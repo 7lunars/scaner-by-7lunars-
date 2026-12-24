@@ -1,0 +1,137 @@
+<!doctype html><html lang="pl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Skaner półki</title><link rel="manifest" href="manifest.json"><link rel="icon" href="icon.svg">
+<style>
+:root{color-scheme:light dark;--bg:#eef1f4;--card:#fff;--ink:#14233b;--mut:#5b6778;--tag:#ffd83d}
+@media(prefers-color-scheme:dark){:root{--bg:#101722;--card:#1a2433;--ink:#eef2f8;--mut:#9eabbd}}
+body{margin:0 auto;max-width:520px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{font-size:28px;margin:0 0 12px}h2{font-size:20px;margin:0 0 4px}
+button,input{font:inherit;border-radius:8px;border:2px solid var(--ink);padding:12px;box-sizing:border-box}
+input{width:100%;background:var(--card);color:var(--ink)}
+button{background:var(--tag);color:#14233b;border-color:#14233b;font-weight:700;width:100%;margin-top:8px}
+.card{background:var(--card);border-radius:12px;padding:16px;margin-top:16px;overflow-wrap:anywhere}
+.score{font-size:56px;font-weight:800;line-height:1;padding:4px 0;border-bottom:8px solid}
+img{max-width:120px;max-height:140px}small{color:var(--mut)}
+.row{background:var(--card);color:var(--ink);border:0;text-align:left;font-weight:400}
+</style></head><body>
+<h1>Skaner półki</h1>
+<div id="cam"></div>
+<button id="scan">Skanuj kod</button>
+<form id="f"><p><input id="code" inputmode="numeric" placeholder="albo wpisz kod kreskowy"></p><button>Sprawdź kod</button></form>
+<div id="out" aria-live="polite"></div>
+<button id="photo">Analizuj zdjęcie etykiety (AI)</button>
+<input id="file" type="file" accept="image/*" capture="environment" hidden>
+<button id="key">Ustaw klucz AI</button>
+<h2 style="margin-top:24px">Historia</h2><div id="hist"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const DB=[['openfoodfacts','Żywność'],['openbeautyfacts','Kosmetyki'],['openpetfoodfacts','Karma'],['openproductsfacts','Inne produkty']];
+let hist=[];try{hist=JSON.parse(localStorage.getItem('hist'))||[]}catch(e){}
+function save(p){hist=[p,...hist.filter(x=>x.code!==p.code)];try{localStorage.setItem('hist',JSON.stringify(hist))}catch(e){}list()}
+const known=p=>['a','b','c','d','e'].includes(p.nutriscore);
+function score(p){
+ let x={a:95,b:80,c:60,d:40,e:20}[p.nutriscore];
+ if(x===undefined){
+  const n=p.n||{};let have=0;x=65;
+  for(const[k,lo,hi,mid,high,bonus]of[['sugars_100g',5,22.5,10,25,5],['salt_100g',.3,1.5,8,20,5],['saturated-fat_100g',1.5,5,8,20,5]]){
+   if(typeof n[k]!=='number')continue;
+   have++;x+=n[k]<=lo?bonus:n[k]>=hi?-high:-mid;
+  }
+  if(have<2)return null;
+  if(n.proteins_100g>=8)x+=10;
+  if(n.fiber_100g>=3)x+=10;
+ }
+ return Math.max(0,Math.min(100,x-Math.min(10,p.additives.length*2)-(p.nova==4?5:0)));
+}
+function fromTable(t){
+ const line=(t.match(/WARTOSCI:.*/)||[''])[0];
+ const v=k=>{const m=line.match(new RegExp(k+'=\\s*([0-9]+(?:[.,][0-9]+)?)'));return m?+m[1].replace(',','.'):undefined};
+ return score({n:{sugars_100g:v('cukry'),salt_100g:v('sol'),'saturated-fat_100g':v('nasycone'),proteins_100g:v('bialko'),fiber_100g:v('blonnik')},additives:Array(v('dodatki')||0),nova:v('nova')});
+}
+const badge=n=>{const c=`hsl(${n*1.2},85%,45%)`;return `<p><span class="score" style="border-color:${c};color:${c}">${n}</span> / 100</p>`};
+const ul=(t,a)=>a.length?`<p><b>${t}</b><br>${a.map(esc).join('<br>')}</p>`:'';
+function points(p){
+ const n=p.n||{},good=[],bad=[];
+ const has=k=>typeof n[k]==='number';
+ if(has('proteins_100g')&&n.proteins_100g>=8)good.push('Dużo białka');
+ if(has('fiber_100g')&&n.fiber_100g>=3)good.push('Dużo błonnika');
+ for(const[k,lo,hi,name]of[['sugars_100g',5,22.5,'cukru'],['salt_100g',.3,1.5,'soli'],['saturated-fat_100g',1.5,5,'tłuszczów nasyconych']]){
+  if(!has(k))continue;
+  if(n[k]<=lo)good.push('Mało '+name);else if(n[k]>=hi)bad.push('Dużo '+name);
+ }
+ if(p.additives.length)bad.push('Dodatki: '+p.additives.join(', '));
+ if(p.nova==4)bad.push('Mocno przetworzony');
+ return ul('✅ Plusy',good)+ul('❌ Minusy',bad);
+}
+function show(p){
+ if(p.ai){$('out').innerHTML=`<div class="card" style="white-space:pre-wrap"><h2>${esc(p.name)}</h2><small>Ocena i opis AI ze zdjęcia, mogą zawierać błędy</small>${typeof p.s==='number'?badge(p.s):''}${esc(p.ai)}</div>`;return}
+ const s=p.kind==='Żywność'?score(p):null;
+ $('out').innerHTML=`<div class="card">${p.img?`<img src="${esc(p.img)}" alt="">`:''}
+ <h2>${esc(p.name)}</h2><small>${esc(p.brand)} (${esc(p.kind)}, ${esc(p.code)})</small>
+ ${s===null?'<p><b>Brak oceny</b> (za mało danych albo to nie żywność). Zrób zdjęcie składu przyciskiem analizy AI</p>':badge(s)+(known(p)?'':'<small>Wynik przybliżony, liczony z wartości odżywczych</small>')}
+ ${p.kind==='Żywność'?points(p):''}
+ ${known(p)?`<p>Nutri-Score: <b>${esc(p.nutriscore.toUpperCase())}</b></p>`:''}
+ ${p.nova?`<p>Przetworzenie (NOVA): <b>${esc(p.nova)}</b> z 4</p>`:''}
+ <p><b>Dodatki:</b> ${esc(p.additives.join(', ')||'brak w danych')}</p>
+ <p><b>Alergeny:</b> ${esc(p.allergens||'brak w danych, sprawdź opakowanie')}</p>
+ <p><b>Skład:</b> ${esc(p.ing||'brak w bazie')}</p></div>`;
+}
+function list(){
+ $('hist').innerHTML=hist.length?'':'<small>Zeskanuj pierwszy produkt.</small>';
+ hist.forEach(p=>{const b=document.createElement('button');b.className='row';b.textContent=p.name;b.onclick=()=>{show(p);scrollTo(0,0)};$('hist').append(b)});
+}
+const clean=a=>(a||[]).map(x=>x.split(':').pop().toUpperCase());
+async function lookup(code){
+ last='';
+ $('out').innerHTML='<div class="card">Szukam…</div>';
+ let failed=false;
+ for(const[db,kind]of DB){
+  try{
+   const r=await fetch(`https://world.${db}.org/api/v2/product/${code}.json?fields=product_name,product_name_pl,brands,image_front_small_url,nutriscore_grade,nova_group,additives_tags,nutriments,allergens_tags,ingredients_text_pl,ingredients_text`);
+   if(!r.ok&&r.status!==404){failed=true;continue}
+   const j=await r.json();if(!j.product)continue;
+   const x=j.product,p={code,kind,name:x.product_name_pl||x.product_name||'Bez nazwy',brand:x.brands||'',img:x.image_front_small_url,nutriscore:x.nutriscore_grade,nova:x.nova_group,n:x.nutriments,additives:[...new Set(clean(x.additives_tags).map(a=>a.replace(/[IVX]+$/,'')))],allergens:clean(x.allergens_tags).join(', '),ing:x.ingredients_text_pl||x.ingredients_text};
+   save(p);show(p);return;
+  }catch(e){failed=true}
+ }
+ const old=hist.find(p=>p.code===code);if(old)return show(old);
+ if(!failed)last=code;
+ $('out').innerHTML=`<div class="card">${failed?'Nie udało się sprawdzić wszystkich baz. Sprawdź internet i spróbuj ponownie.':'Tego produktu nie ma w bazach. Zrób zdjęcie składu przyciskiem analizy AI.'}</div>`;
+}
+let cam,busy=false;
+async function stop(){if(cam){try{await cam.stop();cam.clear()}catch(e){}cam=null}$('scan').textContent='Skanuj kod'}
+$('scan').onclick=async()=>{
+ if(busy)return;busy=true;
+ if(cam){await stop();busy=false;return}
+ try{
+  cam=new Html5Qrcode('cam');
+  await cam.start({facingMode:'environment'},{fps:10,qrbox:{width:260,height:140}},async t=>{if(!cam||!/^\d{8,14}$/.test(t))return;await stop();lookup(t)});
+  $('scan').textContent='Zatrzymaj aparat';
+ }catch(e){cam=null;$('out').innerHTML='<div class="card">Aparat nie działa. Zezwól na dostęp i otwórz stronę przez https, albo wpisz kod ręcznie.</div>'}
+ busy=false;
+};
+$('f').onsubmit=e=>{e.preventDefault();const c=$('code').value.replace(/\D/g,'');if(c)lookup(c)};
+list();
+let last='';
+function askKey(){const k=prompt('Wklej klucz z aistudio.google.com (zostaje w tym telefonie)');if(k)try{localStorage.setItem('gkey',k.trim())}catch(e){}}
+const getKey=()=>{try{return localStorage.getItem('gkey')}catch(e){return null}};
+$('key').onclick=askKey;
+$('photo').onclick=()=>{if(!getKey())askKey();if(getKey())$('file').click()};
+$('file').onchange=async()=>{
+ const f=$('file').files[0];if(!f)return;
+ $('out').innerHTML='<div class="card">AI czyta etykietę…</div>';
+ try{
+  const bm=await createImageBitmap(f),k=Math.min(1,1600/Math.max(bm.width,bm.height)),c=document.createElement('canvas');
+  c.width=bm.width*k;c.height=bm.height*k;c.getContext('2d').drawImage(bm,0,0,c.width,c.height);
+  const text='Po polsku, zwykłym tekstem. Bardzo krótko, bez markdown. Pierwsza linia: nazwa produktu. Druga linia: OCENA: liczba 0-100 (100 najlepiej; surowa skala zdrowotna: dużo cukru, soli lub tłuszczów nasyconych i mocne przetworzenie, np. słodycze, to 5-25, przeciętne produkty 40-60, nieprzetworzone 80-100) albo OCENA: brak, gdy nie widać składu. Potem: ✅ Dobre składniki (po jednym w linii), ❌ Złe składniki, alergeny. Przy każdym dodatku i składniku wartym uwagi napisz po myślniku, po co tam jest i co o nim wiadomo dla zdrowia. Nie pisz rakotwórczy bez oficjalnej podstawy; jeśli IARC go sklasyfikowała, podaj grupę, a słabe lub tylko zwierzęce dowody nazwij wprost. Na końcu, tylko gdy widać tabelę wartości odżywczych żywności, dodaj jedną linię: WARTOSCI: cukry=_; sol=_; nasycone=_; bialko=_; blonnik=_; dodatki=_; nova=_ (gramy na 100 g z kropką, liczba dodatków, nova 1-4; pomiń to, czego nie widać). Nie zgaduj tego, czego nie widać, i nie wymyślaj wyników badań ani zanieczyszczeń.';
+  const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':getKey()},body:JSON.stringify({contents:[{parts:[{text},{inline_data:{mime_type:'image/jpeg',data:c.toDataURL('image/jpeg',.85).split(',')[1]}}]}],generationConfig:{temperature:0}})});
+  if(!r.ok)throw r.status;
+  const ai=(await r.json()).candidates[0].content.parts.map(x=>x.text||'').join('');
+  const m=ai.match(/OCENA:\s*(\d+)/),lines=ai.split('\n'),p={code:last||'ai'+Date.now(),name:lines[0].slice(0,60),s:fromTable(ai)??(m?Math.min(100,+m[1]):null),ai:lines.slice(1).filter(l=>!l.startsWith('OCENA')&&!l.startsWith('WARTOSCI')).join('\n').trim()};save(p);show(p);last='';
+ }catch(e){$('out').innerHTML=`<div class="card">${e===429?'Darmowy limit Google na teraz się skończył. Spróbuj później.':'Analiza się nie udała. Sprawdź internet i klucz AI.'}</div>`}
+ $('file').value='';
+};
+if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script></body></html>
